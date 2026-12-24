@@ -1,0 +1,29 @@
+namespace taskd_blood
+
+pub const SIGTERM: i32 = 15
+
+/// Starts `cmd` under bash in its own process group, both streams going to `log_path`.
+pub fn spawn_logged(cmd: str, cwd: str, log_path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("/bin/bash")
+    c.args.push("-c")
+    c.args.push(cmd.clone())
+    c.cwd = cwd.clone()
+    let log = std.sys.Stream.File { path: log_path.clone() }
+    std.sys.spawn_io(c, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: log.clone(),
+        stderr: log,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+}
+
+pub shareable extern service PidfdSys {
+    /// A close-on-exec descriptor for process `pid`, readable once it has exited (Linux 5.3+, glibc 2.36+).
+    fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open"
+}
+
+/// Sends SIGTERM to the whole process group led by `pid`.
+pub fn term_group(pid: u32) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let _ = std.sys.ProcSys.send_signal(0 - pid.to_i32(), SIGTERM)?
+}

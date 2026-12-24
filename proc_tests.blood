@@ -1,0 +1,47 @@
+namespace taskd_blood
+
+test "exit code survives and both streams share one log" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("taskd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "a.log")
+        let child = spawn_logged("echo out; echo err >&2; exit 7", "/", log)?
+        let exit = std.sys.IoChild.wait(move child)?
+        assert exit == std.sys.Exit.Code { code: 7 }
+        assert std.sys.Fs.read_text(log)? == "out\nerr\n"
+    }
+}
+
+test "SIGTERM reaches grandchildren through the group" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.test.TempDir.with_prefix("taskd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "b.log")
+        let child = spawn_logged("sleep 47 & echo $$!; wait", "/", log)?
+        let grandchild: u64 = 0
+        for _ in 0..200 {
+            let text = std.sys.Fs.read_text(log) ?? ""
+            if text.ends_with("\n") {
+                grandchild = std.num.parse_u64(text.trim()) ?? 0
+                break
+            }
+            let _ = std.sys.IoChild.wait_within(mut child, 10_000_000) ?? .None
+        }
+        let was_alive = grandchild > 0 && (try std.sys.Process.kill(grandchild, 0)).is_ok()
+        let signalled = (try term_group(std.sys.IoChild.pid(child))).is_ok()
+        let exit = std.sys.IoChild.wait(move child)?
+        assert was_alive
+        assert signalled
+        assert exit == std.sys.Exit.Signal { number: 15 }
+        // init reaps the orphan, so give it a moment to disappear.
+        let gone = false
+        for _ in 0..200 {
+            if (try std.sys.Process.kill(grandchild, 0)).is_err() {
+                gone = true
+                break
+            }
+            let _ = std.sys.Process.run_status(std.sys.command("true"))?
+        }
+        assert gone
+    }
+}

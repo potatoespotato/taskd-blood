@@ -1,0 +1,83 @@
+namespace taskd_blood
+
+/// How long a daemon started on demand may take to answer.
+const START_TRIES: u64 = 200
+const START_NAP_MS: i64 = 50
+
+pub struct Paths { pub socket: str, pub state: str, pub home: str }
+
+/// Where the daemon listens and keeps its logs. The socket depends on nothing a session may lack,
+/// so all of them meet at one daemon; `TASKD_SOCKET` overrides it.
+pub fn Paths.from_env() -> Paths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let state = std.path.join(std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(home, ".local/state"), "taskd")
+    let socket = std.sys.Env.var("TASKD_SOCKET") ?? std.path.join(state, "taskd.sock")
+    Paths { socket, state, home }
+}
+
+/// Sends one request line and reads the reply line, waiting for it as long as it takes.
+pub fn ask(socket: str, request: Request) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.Unix.connect(socket)?
+    defer std.sys.Net.close_quiet(move sock)
+    let line = std.json.encode(request)
+    line.push("\n")
+    std.sys.Net.send(sock, std.bytes.of_str(line))?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(sock, mut rx, 65_536)? == 0 {
+            // The daemon went away: never let that look like an answer.
+            fail std.sys.io(.BrokenPipe, socket)
+        }
+        if rx.view_of()[rx.len() - 1] == '\n' {
+            return std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move rx)).trim()
+        }
+    }
+}
+
+priv fn is_up(socket: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    (try ask(socket, Request { op: "health" })).is_ok()
+}
+
+/// Brings the daemon up when nobody answers. Losing a race is fine: the second one just exits.
+pub fn ensure_daemon(paths: Paths, exe: str) needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if is_up(paths.socket) { return }
+    std.sys.Fs.make_dir_all(paths.state)?
+    let log = std.sys.Stream.File { path: std.path.join(paths.state, "daemon.log"), append: true }
+    let child = std.sys.spawn_io(std.sys.command(exe), std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: log.clone(),
+        stderr: log,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    })?
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let std.sys.IoDetachError { child: still, error } = move e
+            std.sys.IoChild.abort(move still)
+            fail error
+        },
+    }
+    for _ in 0..START_TRIES {
+        if is_up(paths.socket) { return }
+        std.sys.Clock.sleep(std.time.millis(START_NAP_MS))
+    }
+    fail std.sys.io(.TimedOut, "the daemon, see ${paths.state}/daemon.log")
+}
+
+/// `taskd wait ID`: prints the completion frame once the task ends. Always prints something,
+/// because to whoever watches the output silence means "still running".
+pub fn wait_for(paths: Paths, id: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let reply = try ask(paths.socket, Request { op: "wait", task_id: .Some(id.clone()) })
+    let (text, code): (str, u8) = match reply {
+        .Ok(line) => if (try std.json.decode<Finished>(line)) is .Ok(done) {
+            (done.frame, 0)
+        } else {
+            ("[taskd] cannot wait for task $id: $line", 1)
+        },
+        .Err(e) => ("[taskd] lost the daemon, outcome of task $id is unknown: ${e.path}: ${e.kind}", 1),
+    }
+    std.sys.Stdio.write_out("$text\n")?
+    code
+}

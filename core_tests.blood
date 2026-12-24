@@ -1,0 +1,23 @@
+namespace taskd_blood
+
+test "durations are short and human" {
+    assert human_duration(6) == "6s"
+    assert human_duration(312) == "5m12s"
+    assert human_duration(3720) == "1h02m"
+}
+
+test "the tail ignores a final newline" {
+    assert last_lines("a\nb\nc\n", 2) == ["b", "c"]
+    assert last_lines("a\nb", 9) == ["a", "b"]
+    assert last_lines("", 3) == []
+}
+
+test "summary JSON keeps nulls" {
+    let t = TaskSummary { task_id: "x", label: "l", status: "running", rc: .None, pid: .Some(3), cmd: "c", cwd: "/", duration_s: 0.0, started_at: "t", ended_at: .None, log_path: "p" }
+    assert std.json.encode(t) == "{\"task_id\":\"x\",\"label\":\"l\",\"status\":\"running\",\"rc\":null,\"pid\":3,\"cmd\":\"c\",\"cwd\":\"/\",\"duration_s\":0.0,\"started_at\":\"t\",\"ended_at\":null,\"log_path\":\"p\"}"
+}
+
+test "optional request fields may be absent" {
+    let r = std.json.decode<Request>("{\"op\":\"run\",\"cmd\":\"ls\"}")?
+    assert r.cmd == .Some("ls") && r.cwd is .None && r.notify_tail is .None
+}

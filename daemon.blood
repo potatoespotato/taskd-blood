@@ -1,0 +1,310 @@
+namespace taskd_blood
+
+/// How often children without a pidfd are looked at: only when `pidfd_open` failed.
+const FALLBACK_BEAT_NS: u64 = 100_000_000
+const MAX_REQUEST_BYTES: u64 = 4_194_304
+
+pub struct Task {
+    pub summary: TaskSummary,
+    pub session_id: str,
+    pub notify_tail: u64,
+    pub started_ns: u64,
+}
+
+/// `pidfd` is `.None` when it could not be opened or watched; such a child is polled instead.
+priv linear struct Running { id: str, child: std.sys.IoChild, pidfd: Option<std.os.Fd> }
+
+/// One client: a request line comes in `rx`, a reply line leaves from `tx`, then it is closed.
+/// `waits_for` names the task whose end is the reply, or is empty.
+priv linear struct Client { sock: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64, waits_for: str }
+
+struct Tasks { all: Vec<Task>, seq: u64, waiting: u64, log_dir: str, home: str }
+
+/// What a request comes to: a reply line now, or the end of a task later.
+priv enum Answer { Now { line: str }, Later { id: str } }
+
+priv enum Sent { All, Part, Gone }
+
+priv fn Tasks.find(ts: Tasks, id: str) -> Option<Task> {
+    for t in ts.all { if t.summary.task_id == id { return .Some(t.clone()) } }
+    .None
+}
+
+/// The summary as of `now`: a running task reports the time it has been running for.
+priv fn Task.snapshot(t: Task, now: u64) -> TaskSummary {
+    let s = t.summary.clone()
+    if s.status == "running" { s.duration_s = seconds_between(t.started_ns, now) }
+    s
+}
+
+priv fn Tasks.finish(mut ts: Tasks, id: str, exit: std.sys.Exit, now: u64, ended_at: str) {
+    for t in mut ts.all {
+        if t.summary.task_id == id {
+            t.summary.duration_s = seconds_between(t.started_ns, now)
+            t.summary.status = "exited"
+            t.summary.ended_at = .Some(ended_at.clone())
+            t.summary.rc = match exit { .Code { code } => .Some(code.to_i32()), _ => .None }
+        }
+    }
+}
+
+priv fn refuse(message: str) -> Answer { .Now(std.json.encode(ErrorBody { error: message.clone() })) }
+priv fn unknown(id: str) -> Answer { refuse("unknown task $id") }
+
+priv fn finished_line(t: Task) -> str needs { std.sys.Fs } {
+    std.json.encode(Finished { frame: completion_frame(t.summary, tail_lines(t.summary.log_path, t.notify_tail)) })
+}
+
+priv fn hex8(v: u64) -> str {
+    let s = ""
+    for i in 0..8 { s.push_byte(std.enc.hex_digit_lower((v >> (28 - i * 4)) & 15) & 127) }
+    s
+}
+
+priv fn timestamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() }) }
+
+/// The program a command starts with, or `task` when there is none.
+priv fn first_word(cmd: str) -> str {
+    let s = cmd.trim()
+    for i in 0..s.len() {
+        if s.byte(i) <= ' ' { return s[0..i].clone() }
+    }
+    if s.len() == 0 { "task" } else { s }
+}
+
+// ── Descriptors ─────────────────────────────────────────────────────────────
+
+/// Every descriptor is registered under its own number.
+priv fn token_of(fd: std.os.Fd) -> std.sys.Token {
+    std.sys.Token { raw: fd.borrow().raw_fd().to_u64() }
+}
+
+priv fn watch(mut p: std.sys.Poller, fd: std.os.Fd) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.register_fd(mut p, fd.borrow(), token_of(fd), std.sys.Interest.of(.Readable))).is_ok()
+}
+
+priv fn drop_fd(mut p: std.sys.Poller, move fd: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// A watched pidfd for `child`, or `.None` when the system refuses one.
+priv fn watch_exit(mut p: std.sys.Poller, child: std.sys.IoChild) -> Option<std.os.Fd> needs { PidfdSys, std.sys.Poll, std.sys.Net } {
+    let raw = PidfdSys.pidfd_open(std.sys.IoChild.pid(child).to_i32(), 0) ?? return .None
+    let fd = std.os.from_raw(raw)
+    if watch(mut p, fd) { return .Some(move fd) }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+/// Whether the child behind `pidfd` is worth asking: always, when nothing watches it.
+priv fn may_have_ended(pidfd: Option<std.os.Fd>, ready: Set<u64>) -> bool {
+    match pidfd { .Some(fd) => ready.contains(token_of(fd).raw), .None => true }
+}
+
+/// Reads what `sock` has ready onto `rx`: `false` once the peer closed or failed.
+priv fn pull(sock: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.recv_upto(sock, mut rx, 65_536)? > 0 } catch {
+        std.sys.IoError { kind, .. } => kind is .WouldBlock,
+    }
+}
+
+/// Writes `tx[sent..]` without ever waiting, so a client that stopped reading blocks nobody.
+priv fn push(sock: std.os.Fd, tx: std.bytes.Bytes, mut sent: u64) -> Sent needs { std.sys.Net } {
+    try {
+        while sent < tx.len() { sent += std.sys.Net.send_from(sock, tx, sent)? }
+        .All
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Part } else { .Gone },
+    }
+}
+
+// ── Requests ────────────────────────────────────────────────────────────────
+
+priv fn run(move r: Request, mut ts: Tasks, mut running: Vec<Running>, mut p: std.sys.Poller) -> Answer needs { PidfdSys, std.sys.Poll, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let Request { cmd: asked, cwd: dir, label: name, session_id: session, notify_tail, .. } = move r
+    let .Some(cmd) = move asked else { return refuse("missing field `cmd`") }
+    ts.seq += 1
+    let id = hex8((std.time.wall_ns().to_u64() ^ (ts.seq << 32)) & 0xffff_ffff)
+    let label = move name ?? first_word(cmd)
+    let cwd = move dir ?? ts.home.clone()
+    let log_path = std.path.join(ts.log_dir, "$id-${label.replace("/", "_")}.log")
+    let child = try {
+        std.sys.Fs.make_dir_all(ts.log_dir)?
+        spawn_logged(cmd, cwd, log_path)?
+    } catch {
+        std.sys.IoError { kind, path } => return refuse("spawn failed: $path: $kind"),
+    }
+    let summary = TaskSummary {
+        task_id: id.clone(), label, status: "running", rc: .None,
+        pid: .Some(std.sys.IoChild.pid(child)), cmd: cmd.clone(), cwd, duration_s: 0.0,
+        started_at: timestamp(), ended_at: .None, log_path,
+    }
+    let line = std.json.encode(summary)
+    ts.all.push(Task {
+        summary, session_id: move session ?? "unknown",
+        notify_tail: notify_tail ?? DEFAULT_NOTIFY_TAIL, started_ns: std.sys.Clock.now(),
+    })
+    let pidfd = watch_exit(mut p, child)
+    running.push_linear(Running { id, child, pidfd })
+    .Now(line)
+}
+
+priv fn status(r: Request, ts: Tasks, now: u64) -> Answer {
+    if r.task_id is .Some(id) {
+        let .Some(t) = ts.find(id) else { return unknown(id) }
+        return .Now(std.json.encode(t.snapshot(now)))
+    }
+    let wanted = r.session_id ?? "*"
+    let tasks: Vec<TaskSummary> = []
+    for t in ts.all {
+        if wanted == "*" || wanted == t.session_id { tasks.push(t.snapshot(now)) }
+    }
+    .Now(std.json.encode(TaskList { tasks }))
+}
+
+/// Answers one request line. `ready` children were reaped before this, so a pid is never stale.
+priv fn handle(line: [u8], mut ts: Tasks, mut running: Vec<Running>, mut p: std.sys.Poller) -> Answer needs { PidfdSys, std.sys.ProcSys, std.sys.Poll, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let r = std.json.decode_bytes<Request>(line) ?? return refuse("bad request: expected a JSON object with `op`")
+    let now = std.sys.Clock.now()
+    if r.op == "run" { return run(move r, mut ts, mut running, mut p) }
+    if r.op == "status" { return status(r, ts, now) }
+    if r.op == "health" {
+        return .Now(std.json.encode(Health {
+            ok: true, pid: std.sys.Process.pid(), tasks: ts.all.len(), running: running.len_linear(), waiting: ts.waiting,
+        }))
+    }
+    if r.op != "logs" && r.op != "kill" && r.op != "wait" { return refuse("unknown op ${r.op}") }
+    let .Some(id) = r.task_id else { return refuse("missing field `task_id`") }
+    let .Some(t) = ts.find(id) else { return unknown(id) }
+    let s = t.snapshot(now)
+    if r.op == "wait" {
+        return if s.status == "exited" { .Now(finished_line(t)) } else { .Later(id) }
+    }
+    if r.op == "kill" {
+        // Losing the race with the task's own exit is fine.
+        if s.status == "running" && s.pid is .Some(pid) { term_group(pid) ?? () }
+        return .Now(std.json.encode(s))
+    }
+    let lines = tail_lines(s.log_path, r.tail ?? DEFAULT_LOG_TAIL)
+    .Now(std.json.encode(TaskLogs {
+        task_id: s.task_id, label: s.label, status: s.status, rc: s.rc, pid: s.pid, cmd: s.cmd,
+        cwd: s.cwd, duration_s: s.duration_s, started_at: s.started_at, ended_at: s.ended_at, log_path: s.log_path, lines,
+    }))
+}
+
+// ── The loop ────────────────────────────────────────────────────────────────
+
+/// Takes every pending connection. When the system refuses one for want of descriptors the
+/// listener stays readable, so pause instead of spinning.
+priv fn accept_all(listener: std.os.Fd, mut clients: Vec<Client>, mut p: std.sys.Poller) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let more = true
+    while more {
+        more = try {
+            let sock = std.sys.Unix.accept(listener)?
+            if (try std.sys.Net.set_nonblocking(sock, true)).is_ok() && watch(mut p, sock) {
+                clients.push_linear(Client { sock, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, waits_for: "" })
+            } else {
+                std.sys.Net.close_quiet(move sock)
+            }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(100)) }
+                false
+            },
+        }
+    }
+}
+
+/// Serves `listener` for good. One thread owns everything: it sleeps in `epoll` until a child
+/// exits, a client speaks or leaves, or a new one connects.
+pub fn serve(listener: std.os.Fd, log_dir: str, home: str) needs { PidfdSys, std.sys.ProcSys, std.sys.Poll, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ts = Tasks { all: [], seq: 0, waiting: 0, log_dir: log_dir.clone(), home: home.clone() }
+    let running = Vec.new_linear<Running>()
+    let clients = Vec.new_linear<Client>()
+    defer drop_all(move running, move clients)
+    let p = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut p, listener.borrow(), token_of(listener), std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let beat: Option<u64> = .None
+    while true {
+        let _ = std.sys.Poll.wait(mut p, mut events, beat)?
+        let ready: Set<u64> = Set.new()
+        for e in events { let _ = ready.insert(e.token.raw) }
+
+        let ended: Set<str> = Set.new()
+        for r in move std.mem.replace(mut running, Vec.new_linear<Running>()) {
+            let Running { id, child, pidfd } = move r
+            let exit: Option<std.sys.Exit> = if may_have_ended(pidfd, ready) { std.sys.IoChild.try_wait(mut child) ?? .None } else { .None }
+            if exit is .Some(how) {
+                ts.finish(id, how, std.sys.Clock.now(), timestamp())
+                let _ = std.sys.IoChild.wait(move child) ?? how
+                if move pidfd is .Some(fd) { drop_fd(mut p, move fd) }
+                let _ = ended.insert(id)
+            } else {
+                running.push_linear(Running { id, child, pidfd })
+            }
+        }
+
+        let waiting: u64 = 0
+        for c in move std.mem.replace(mut clients, Vec.new_linear<Client>()) {
+            let Client { sock, rx, tx, sent, waits_for } = move c
+            let gone = false
+            if tx.is_empty() && ready.contains(token_of(sock).raw) {
+                gone = !pull(sock, mut rx)
+                let end = std.bytes.find_byte_opt(rx.view_of(), '\n')
+                if waits_for.is_empty() && end is .Some(at) {
+                    match handle(rx.view_of()[0..at], mut ts, mut running, mut p) {
+                        .Now(line) => {
+                            tx.push_str(line)
+                            tx.push_byte('\n')
+                        },
+                        .Later(id) => waits_for = id,
+                    }
+                } else if rx.len() > MAX_REQUEST_BYTES {
+                    gone = true
+                }
+            }
+            if !waits_for.is_empty() && ended.contains(waits_for) && ts.find(waits_for) is .Some(t) {
+                tx.push_str(finished_line(t))
+                tx.push_byte('\n')
+                waits_for = ""
+            }
+            if !gone && !tx.is_empty() {
+                let left = push(sock, tx, mut sent)
+                gone = !(left is .Part) || (try std.sys.Poll.modify_fd(mut p, sock.borrow(), token_of(sock), std.sys.Interest.of(.Writable))).is_err()
+            }
+            if gone {
+                drop_fd(mut p, move sock)
+            } else {
+                if !waits_for.is_empty() { waiting += 1 }
+                clients.push_linear(Client { sock, rx, tx, sent, waits_for })
+            }
+        }
+        ts.waiting = waiting
+
+        // New clients come last, so a number in `ready` never names a descriptor opened after it.
+        if ready.contains(token_of(listener).raw) { accept_all(listener, mut clients, mut p) }
+        beat = if any_unwatched(running) { .Some(FALLBACK_BEAT_NS) } else { .None }
+    }
+}
+
+priv fn any_unwatched(running: Vec<Running>) -> bool {
+    for r in running { if r.pidfd is .None { return true } }
+    false
+}
+
+priv fn drop_all(move running: Vec<Running>, move clients: Vec<Client>) needs { std.sys.Process, std.sys.Net } {
+    for r in move running {
+        let Running { id: _, child, pidfd } = move r
+        std.sys.IoChild.abort(move child)
+        if move pidfd is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+    for c in move clients {
+        let Client { sock, .. } = move c
+        std.sys.Net.close_quiet(move sock)
+    }
+}

@@ -1,0 +1,240 @@
+/// `taskd mcp`: a stdio MCP server. Every tool is one request to the daemon. A client that knows
+/// the tasks extension gets `task_run` as an MCP task and follows it by itself; any other client
+/// gets a `taskd wait` command to run under Monitor.
+namespace taskd_blood
+
+const LATEST_HANDSHAKE: str = "2025-11-25"
+/// The revision without a handshake, where a tool call may be answered with a task.
+const MODERN: str = "2026-07-28"
+const TASKS: str = "io.modelcontextprotocol/tasks"
+const SERVER_INFO: str = "{\"name\":\"taskd\",\"version\":\"0.3.0\"}"
+const CACHEABLE: str = "\"ttlMs\":3600000,\"cacheScope\":\"private\""
+const INSTRUCTIONS: str = "Long-running shell tasks. Start one with task_run and keep working. When it becomes an MCP task, its outcome is delivered to you by itself: do nothing else. When it returns wait_cmd instead, run that at once via Monitor({command: wait_cmd, timeout_ms: 1800000}), one monitor per task. Never poll task_status in a loop and never write an `until` loop for a task."
+
+/// One JSON document; the line breaks are for people and are dropped before it is sent.
+const TOOLS: str = """
+{"tools":[
+{"name":"task_run",
+"description":"Start a long-running shell command under the taskd daemon and return immediately. The exit code and the tail of the log are delivered when it ends. If the call becomes an MCP task, just keep working. If it returns wait_cmd, right away call Monitor({command: wait_cmd, timeout_ms: 1800000}). Never poll it and never write an `until` loop for it.",
+"inputSchema":{"type":"object","required":["cmd"],"properties":{
+"cmd":{"type":"string","description":"Shell command, run through `bash -c` in `cwd`."},
+"cwd":{"type":["string","null"],"description":"Working directory. Defaults to the directory of this session."},
+"label":{"type":["string","null"],"description":"Short name used in the completion notification."},
+"notify_tail":{"type":["integer","null"],"minimum":0,"description":"How many trailing log lines to include in the notification."}}}},
+{"name":"task_status",
+"description":"Status of one task, or of every task started by this session.",
+"inputSchema":{"type":"object","properties":{
+"task_id":{"type":["string","null"],"description":"Omit to list every task started by this session."}}},
+"outputSchema":{"type":"object","required":["body"],"properties":{"body":{}}}},
+{"name":"task_logs",
+"description":"Last N lines of a task's combined stdout/stderr.",
+"inputSchema":{"type":"object","required":["task_id"],"properties":{
+"task_id":{"type":"string"},"tail":{"type":["integer","null"],"minimum":0}}},
+"outputSchema":{"type":"object","required":["body"],"properties":{"body":{}}}},
+{"name":"task_kill",
+"description":"Send SIGTERM to a running task's process group.",
+"inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}},
+"outputSchema":{"type":"object","required":["body"],"properties":{"body":{}}}}
+]}
+"""
+
+@derive(std.Json)
+priv struct ToolArgs {
+    cmd: Option<str> = .None,
+    cwd: Option<str> = .None,
+    label: Option<str> = .None,
+    notify_tail: Option<u64> = .None,
+    task_id: Option<str> = .None,
+    tail: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct Started { task_id: str, label: str, log_path: str, wait_cmd: str, instruction: str }
+
+/// What the shim knows about the session it serves.
+pub struct Session { pub paths: Paths, pub id: str, pub cwd: str, pub exe: str, pub wait_prefix: str }
+
+/// `s` as one word of a shell command.
+pub fn shell_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+priv fn error_line(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn result_line(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+/// A tool result whose structured content is the JSON object `body`.
+priv fn tool_ok(body: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body)}}],\"structuredContent\":$body,\"isError\":false}"
+}
+
+priv fn tool_failed(message: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}],\"isError\":true}"
+}
+
+priv fn run_result(s: Session, reply: str) -> str {
+    let t = std.json.decode<TaskSummary>(reply) ?? return tool_failed("unexpected reply from taskd: $reply")
+    let wait_cmd = "${s.wait_prefix} ${t.task_id}"
+    let instruction = "Do not poll. Call Monitor now with command=${std.json.encode(wait_cmd)} and timeout_ms=1800000, then keep working: completion arrives as a notification and the watch ends by itself. If the monitor expires first, run the same command again: a finished task is reported at once."
+    let started = std.json.encode(Started { task_id: t.task_id, label: t.label, log_path: t.log_path, wait_cmd, instruction })
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(started)}}],\"isError\":false}"
+}
+
+/// What a tool call comes to: its result, or the handle of a task that will have one.
+priv enum Called { Done { result: str }, Task { handle: str } }
+
+priv fn done(result: str) -> Option<Called> { .Some(Called.Done { result: result.clone() }) }
+
+/// The answer to `tools/call`, or `.None` for a tool that does not exist.
+priv fn call_tool(s: Session, name: str, move args: ToolArgs, as_task: bool) -> Option<Called> needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let ToolArgs { cmd, cwd, label, notify_tail, task_id, tail } = move args
+    let request = match name {
+        "task_run" => Request {
+            op: "run", cmd, cwd: .Some(move cwd ?? s.cwd.clone()), label,
+            session_id: .Some(s.id.clone()), notify_tail,
+        },
+        "task_status" => Request { op: "status", task_id, session_id: .Some(s.id.clone()) },
+        "task_logs" => Request { op: "logs", task_id, tail },
+        "task_kill" => Request { op: "kill", task_id },
+        _ => return .None,
+    }
+    let reply = try {
+        ensure_daemon(s.paths, s.exe)?
+        ask(s.paths.socket, request)?
+    } catch {
+        std.sys.IoError { kind, path } => return done(tool_failed("taskd: $path: $kind")),
+    }
+    if (try std.json.decode<ErrorBody>(reply)) is .Ok(e) { return done(tool_failed(e.error)) }
+    if name != "task_run" { return done(tool_ok("{\"body\":$reply}")) }
+    if as_task && (try std.json.decode<TaskSummary>(reply)) is .Ok(t) {
+        return .Some(Called.Task { handle: "{\"resultType\":\"task\",${task_fields(t, "working")}}" })
+    }
+    done(run_result(s, reply))
+}
+
+priv fn initialize(asked: str) -> str {
+    let known = asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18"
+    let version = if known { asked.clone() } else { LATEST_HANDSHAKE }
+    "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":$SERVER_INFO,\"instructions\":${std.json.encode(INSTRUCTIONS)}}"
+}
+
+priv fn discover() -> str {
+    "{\"supportedVersions\":[\"$MODERN\"],\"capabilities\":{\"tools\":{},\"extensions\":{\"$TASKS\":{}}},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$SERVER_INFO},\"instructions\":${std.json.encode(INSTRUCTIONS)},$CACHEABLE}"
+}
+
+/// `result` with the fields of `head` put in front: both are the inside or whole of one object.
+priv fn with_fields(head: str, result: str) -> str {
+    if result == "{}" { "{$head}" } else { "{$head,${result[1..result.len()]}" }
+}
+
+/// The fields every state of an MCP task has in common.
+priv fn task_fields(t: TaskSummary, status: str) -> str {
+    // A young task is likely a short one, so look at it often at first.
+    let poll_ms: u64 = if t.duration_s < 60.0 { 1000 } else { 5000 }
+    let updated = t.ended_at ?? t.started_at
+    let message = "${t.label}, log: ${t.log_path}"
+    "\"taskId\":${std.json.encode(t.task_id)},\"status\":\"$status\",\"statusMessage\":${std.json.encode(message)},\"createdAt\":${std.json.encode(t.started_at)},\"lastUpdatedAt\":${std.json.encode(updated)},\"ttlMs\":null,\"pollIntervalMs\":$poll_ms"
+}
+
+/// A failed task in one line. The client folds the line breaks of an error away, which would ruin
+/// a log tail, so this carries the verdict, the last line of the output and where to read it all.
+pub fn failure_line(frame: str) -> str {
+    let lines = frame.split("\n")
+    let verdict = lines[0]
+    if lines.len() < 3 { return "$verdict | read the log file for the output, if any" }
+    "$verdict | last line: ${lines[lines.len() - 1].trim()} | read the log file for the full output"
+}
+
+/// The reply to `tasks/get`, `tasks/cancel` or `tasks/update`.
+priv fn task_method(s: Session, id: str, method: str, task_id: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let op = if method == "tasks/cancel" { "kill" } else { "status" }
+    let answer = try {
+        ensure_daemon(s.paths, s.exe)?
+        ask(s.paths.socket, Request { op, task_id: .Some(task_id.clone()) })?
+    } catch {
+        std.sys.IoError { kind, path } => return error_line(id, -32603, "taskd: $path: $kind"),
+    }
+    let t = std.json.decode<TaskSummary>(answer) ?? return error_line(id, -32602, "unknown task $task_id")
+    if method != "tasks/get" { return result_line(id, "{\"resultType\":\"complete\"}") }
+    if t.status == "running" { return result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "working")}}") }
+    let frame = try {
+        ask(s.paths.socket, Request { op: "wait", task_id: .Some(task_id.clone()) })?
+    } catch {
+        std.sys.IoError { kind, path } => return error_line(id, -32603, "taskd: $path: $kind"),
+    }
+    let done = std.json.decode<Finished>(frame) ?? return error_line(id, -32603, "unexpected reply from taskd: $frame")
+    let ok = t.rc == .Some(0)
+    let text = if ok { done.frame.clone() } else { failure_line(done.frame) }
+    let outcome = "{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${!ok}}"
+    result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "completed")},\"result\":$outcome}")
+}
+
+/// The reply line to one message, or `.None` for a notification.
+pub fn mcp_reply(s: Session, line: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let _ = std.json.decode_value_bytes(std.bytes.of_str(line), 64) ?? return .Some(error_line("null", -32700, "parse error"))
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let method = c.opt_str("method") ?? .None
+    let id_at = c.get_field("id") ?? .None
+    let id = match id_at { .Some(at) => std.bytes.to_str(at.raw() ?? b"null") ?? "null", .None => "" }
+    let .Some(name) = method else {
+        // A response to a request this server never sends, or not a message at all.
+        return if id.is_empty() { .Some(error_line("null", -32600, "invalid request")) } else { .None }
+    }
+    if id.is_empty() { return .None }
+    let given = c.get_field("params") ?? .None
+    let params = given ?? std.json.Cursor.new(b"{}")
+    let meta = (params.get_field("_meta") ?? .None) ?? std.json.Cursor.new(b"{}")
+    let version = meta.str_or("io.modelcontextprotocol/protocolVersion", "") ?? ""
+    if !version.is_empty() && version != MODERN {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"$MODERN\"],\"requested\":${std.json.encode(version)}}}}")
+    }
+    let modern = !version.is_empty()
+    if modern && (name == "tasks/get" || name == "tasks/cancel" || name == "tasks/update") {
+        return .Some(task_method(s, id, name, params.str_or("taskId", "") ?? ""))
+    }
+    let result = if name == "server/discover" && modern {
+        discover()
+    } else if name == "initialize" {
+        initialize(params.str_or("protocolVersion", "") ?? "")
+    } else if name == "ping" {
+        "{}"
+    } else if name == "tools/list" {
+        let list = TOOLS.replace("\n", "")
+        if modern { with_fields(CACHEABLE, list) } else { list }
+    } else if name == "tools/call" {
+        let tool = params.str_or("name", "") ?? ""
+        let raw = (params.get_field("arguments") ?? .None) ?? std.json.Cursor.new(b"{}")
+        let as_task = modern && takes_tasks(meta)
+        match (try raw.decode<ToolArgs>()) {
+            .Err(_) => tool_failed("arguments do not match the input schema"),
+            .Ok(args) => match call_tool(s, tool, args.clone(), as_task) {
+                .None => return .Some(error_line(id, -32602, "tool not found")),
+                .Some(Called.Task { handle }) => return .Some(result_line(id, handle)),
+                .Some(Called.Done { result }) => result,
+            },
+        }
+    } else {
+        return .Some(error_line(id, -32601, name))
+    }
+    .Some(result_line(id, if modern { with_fields("\"resultType\":\"complete\"", result) } else { result }))
+}
+
+/// Whether the client said in this very request that it can follow a task.
+priv fn takes_tasks(meta: std.json.Cursor) -> bool {
+    try { meta.field("io.modelcontextprotocol/clientCapabilities")?.field("extensions")?.get_field(TASKS)? is .Some } catch { std.json.Bad { .. } => false }
+}
+
+/// Serves newline-delimited JSON-RPC until standard input ends.
+pub fn serve_mcp(s: Session) needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut pending)? > 0 {
+        while std.bytes.find_byte_opt(pending.view_of(), '\n') is .Some(at) {
+            let line = std.sys.decode_utf8_lossy(pending.view_of()[0..at].to_vec())
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(pending.view_of()[at + 1..pending.len()])
+            pending = move rest
+            if line.trim().is_empty() { continue }
+            if mcp_reply(s, line) is .Some(reply) { std.sys.Stdio.write_out("$reply\n")? }
+        }
+    }
+}
