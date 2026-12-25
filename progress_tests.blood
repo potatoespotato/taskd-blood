@@ -1,0 +1,58 @@
+namespace taskd_blood
+
+priv fn past(label: str, duration_s: f64) -> PastRun { PastRun { label: label.clone(), duration_s } }
+
+test "a pytest marker is read from the last line that has one" {
+    assert marker_percent(["a PASSED [  7%]", "b PASSED [ 68%]", "still going"]) == .Some(68)
+    assert marker_percent(["....  [100%]"]) == .Some(100)
+    assert marker_percent(["Coverage: 91%", "x[5]%]", "[%]", "[999%]", ""]) is .None
+}
+
+test "the bar fills by whole cells" {
+    assert bar(0) == "░░░░░░░░░░"
+    assert bar(68) == "██████░░░░"
+    assert bar(100) == "██████████"
+}
+
+test "a marker wins, then the estimate, then the time alone" {
+    let e = Estimate { low_s: 20.0, mid_s: 60.0, high_s: 95.0 }
+    assert progress_text(.Some(68), 134.0, .Some(e)) == "██████░░░░ 68% 2m14s"
+    assert progress_text(.Some(100), 30.0, .Some(e)) == "█████░░░░░ ~50% 30s, usually 20s–1m35s"
+    assert progress_text(.None, 600.0, .Some(e)) == "█████████░ ~95% 10m00s, usually 20s–1m35s"
+    assert progress_text(.None, 6.0, .Some(Estimate { low_s: 12.1, mid_s: 12.3, high_s: 12.8 })) == "████░░░░░░ ~48% 6s, usually 12s"
+    assert progress_text(.None, 7.0, .None) == "7s"
+}
+
+test "card ids and numbers do not make labels differ" {
+    assert label_words("docs-73 Lint 2").len() == 1
+    assert label_words("docs-73 Lint 2").contains("lint")
+}
+
+test "a command is its programs, flags and paths, without numbers" {
+    let words = command_words("cd /tmp && Uv run pytest -q tests/unit --maxfail=3 > out2.log")
+    for w in ["cd", "/tmp", "uv", "run", "pytest", "-q", "tests/unit", "--maxfail"] { assert words.contains(w) }
+    assert words.len() == 8
+}
+
+test "the estimate is the middle and the range of the similar runs" {
+    let runs: Vec<PastRun> = [past("a-1 lint", 10.0), past("a-2 lint", 30.0), past("a-3 lint", 20.5), past("a-4 integration", 900.0)]
+    let .Some(e) = estimate("b-9 lint", "", runs) else { assert false }
+    assert e.low_s == 10.0 && e.mid_s == 20.5 && e.high_s == 30.0
+    assert estimate("b-9 integration", "", runs) is .None
+    assert estimate("123", "", runs) is .None
+}
+
+test "a like command counts when the label says nothing" {
+    let runs: Vec<PastRun> = []
+    for i in 1..4 { runs.push(PastRun { label: "x$i", duration_s: i.to_f64(), cmd: .Some("cargo build --release -j$i") }) }
+    let .Some(e) = estimate("final", "cargo build --release", runs) else { assert false }
+    assert e.mid_s == 2.0
+    assert estimate("final", "bun test", runs) is .None
+}
+
+test "only the nine newest equals count, and the range drops one on each side" {
+    let runs: Vec<PastRun> = [past("lint", 500.0), past("lint", 500.0)]
+    for i in 1..10 { runs.push(past("lint", i.to_f64())) }
+    let .Some(e) = estimate("lint", "", runs) else { assert false }
+    assert e.low_s == 2.0 && e.mid_s == 5.0 && e.high_s == 8.0
+}

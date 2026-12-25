@@ -101,14 +101,17 @@ pub fn last_lines(text: str, count: u64) -> Vec<str> {
 }
 
 /// Last `count` lines of the file at `path`, read from its end. Empty when it cannot be read.
-pub fn tail_lines(path: str, count: u64) -> Vec<str> needs { std.sys.Fs } {
+pub fn tail_lines(path: str, count: u64) -> Vec<str> needs { std.sys.Fs } { tail_lines_within(path, count, TAIL_WINDOW_BYTES) }
+
+/// The same, looking at no more than the last `window` bytes.
+pub fn tail_lines_within(path: str, count: u64, window: u64) -> Vec<str> needs { std.sys.Fs } {
     if count == 0 { return [] }
     let bytes = std.bytes.Bytes.new()
     let ok = try {
         let fd = std.sys.Fs.open(path, .Read)?
         defer { std.sys.Fs.close(move fd) ?? () }
         let size = std.sys.Fs.size(fd)?
-        let from = if size > TAIL_WINDOW_BYTES { size - TAIL_WINDOW_BYTES } else { 0 }
+        let from = if size > window { size - window } else { 0 }
         while from < size {
             let n = std.sys.Fs.read_at(fd, from, size - from, mut bytes)?
             if n == 0 { break }

@@ -107,7 +107,7 @@ priv fn call_tool(s: Session, name: str, move args: ToolArgs, as_task: bool) -> 
     if (try std.json.decode<ErrorBody>(reply)) is .Ok(e) { return done(tool_failed(e.error)) }
     if name != "task_run" { return done(tool_ok("{\"body\":$reply}")) }
     if as_task && (try std.json.decode<TaskSummary>(reply)) is .Ok(t) {
-        return .Some(Called.Task { handle: "{\"resultType\":\"task\",${task_fields(t, "working")}}" })
+        return .Some(Called.Task { handle: "{\"resultType\":\"task\",${task_fields(t, "working", "")}}" })
     }
     done(run_result(s, reply))
 }
@@ -128,11 +128,12 @@ priv fn with_fields(head: str, result: str) -> str {
 }
 
 /// The fields every state of an MCP task has in common.
-priv fn task_fields(t: TaskSummary, status: str) -> str {
+priv fn task_fields(t: TaskSummary, status: str, progress: str) -> str {
     // A young task is likely a short one, so look at it often at first.
     let poll_ms: u64 = if t.duration_s < 60.0 { 1000 } else { 5000 }
     let updated = t.ended_at ?? t.started_at
-    let message = "${t.label}, log: ${t.log_path}"
+    let head = if progress.is_empty() { t.label.clone() } else { "${t.label} $progress" }
+    let message = "$head, log: ${t.log_path}"
     "\"taskId\":${std.json.encode(t.task_id)},\"status\":\"$status\",\"statusMessage\":${std.json.encode(message)},\"createdAt\":${std.json.encode(t.started_at)},\"lastUpdatedAt\":${std.json.encode(updated)},\"ttlMs\":null,\"pollIntervalMs\":$poll_ms"
 }
 
@@ -156,7 +157,10 @@ priv fn task_method(s: Session, id: str, method: str, task_id: str) -> str needs
     }
     let t = std.json.decode<TaskSummary>(answer) ?? return error_line(id, -32602, "unknown task $task_id")
     if method != "tasks/get" { return result_line(id, "{\"resultType\":\"complete\"}") }
-    if t.status == "running" { return result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "working")}}") }
+    if t.status == "running" {
+        let progress = progress_of(t, history_path(s.paths.state))
+        return result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "working", progress)}}")
+    }
     let frame = try {
         ask(s.paths.socket, Request { op: "wait", task_id: .Some(task_id.clone()) })?
     } catch {
@@ -166,7 +170,7 @@ priv fn task_method(s: Session, id: str, method: str, task_id: str) -> str needs
     let ok = t.rc == .Some(0)
     let text = if ok { done.frame.clone() } else { failure_line(done.frame) }
     let outcome = "{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${!ok}}"
-    result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "completed")},\"result\":$outcome}")
+    result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "completed", "")},\"result\":$outcome}")
 }
 
 /// The reply line to one message, or `.None` for a notification.

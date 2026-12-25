@@ -18,7 +18,7 @@ priv linear struct Running { id: str, child: std.sys.IoChild, pidfd: Option<std.
 /// `waits_for` names the task whose end is the reply, or is empty.
 priv linear struct Client { sock: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64, waits_for: str }
 
-struct Tasks { all: Vec<Task>, seq: u64, waiting: u64, log_dir: str, home: str }
+struct Tasks { all: Vec<Task>, seq: u64, waiting: u64, log_dir: str, history: str, home: str }
 
 /// What a request comes to: a reply line now, or the end of a task later.
 priv enum Answer { Now { line: str }, Later { id: str } }
@@ -46,6 +46,17 @@ priv fn Tasks.finish(mut ts: Tasks, id: str, exit: std.sys.Exit, now: u64, ended
             t.summary.rc = match exit { .Code { code } => .Some(code.to_i32()), _ => .None }
         }
     }
+}
+
+/// Adds an ended task to the history. A killed one says nothing about how long the work takes,
+/// and a history that cannot be written only costs estimates.
+priv fn Tasks.record(ts: Tasks, id: str) needs { std.sys.Fs } {
+    let .Some(t) = ts.find(id) else { return }
+    let s = t.summary.clone()
+    if s.rc is .None { return }
+    remember(ts.history, PastRun {
+        label: s.label, duration_s: s.duration_s, cmd: .Some(s.cmd), cwd: .Some(s.cwd), rc: s.rc, ended_at: s.ended_at,
+    }) ?? ()
 }
 
 priv fn refuse(message: str) -> Answer { .Now(std.json.encode(ErrorBody { error: message.clone() })) }
@@ -219,8 +230,8 @@ priv fn accept_all(listener: std.os.Fd, mut clients: Vec<Client>, mut p: std.sys
 
 /// Serves `listener` for good. One thread owns everything: it sleeps in `epoll` until a child
 /// exits, a client speaks or leaves, or a new one connects.
-pub fn serve(listener: std.os.Fd, log_dir: str, home: str) needs { PidfdSys, std.sys.ProcSys, std.sys.Poll, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let ts = Tasks { all: [], seq: 0, waiting: 0, log_dir: log_dir.clone(), home: home.clone() }
+pub fn serve(listener: std.os.Fd, log_dir: str, history: str, home: str) needs { PidfdSys, std.sys.ProcSys, std.sys.Poll, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ts = Tasks { all: [], seq: 0, waiting: 0, log_dir: log_dir.clone(), history: history.clone(), home: home.clone() }
     let running = Vec.new_linear<Running>()
     let clients = Vec.new_linear<Client>()
     defer drop_all(move running, move clients)
@@ -241,6 +252,7 @@ pub fn serve(listener: std.os.Fd, log_dir: str, home: str) needs { PidfdSys, std
             let exit: Option<std.sys.Exit> = if may_have_ended(pidfd, ready) { std.sys.IoChild.try_wait(mut child) ?? .None } else { .None }
             if exit is .Some(how) {
                 ts.finish(id, how, std.sys.Clock.now(), timestamp())
+                ts.record(id)
                 let _ = std.sys.IoChild.wait(move child) ?? how
                 if move pidfd is .Some(fd) { drop_fd(mut p, move fd) }
                 let _ = ended.insert(id)

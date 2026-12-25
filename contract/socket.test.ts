@@ -246,6 +246,32 @@ test("mcp modern: task_run is a task only for a client that takes tasks", async 
   expect(fine.result.result.content[0].text).toEndWith("--- last 2 lines ---\na\nb");
 });
 
+test("mcp modern: a running task reports progress from its marker, then from similar past runs", async () => {
+  const e = envFor("progress"); // its own history: other tests run like commands
+  const at = e.TASKD_SOCKET;
+  const message = async (cmd: string, label: string) => {
+    const [t] = await mcp(rpc(1, "tools/call", { ...tasks, name: "task_run", arguments: { cmd, label } }), e);
+    await Bun.sleep(300);
+    const [got] = await mcp(rpc(1, "tasks/get", { ...tasks, taskId: t.result.taskId }), e);
+    await ask({ op: "kill", task_id: t.result.taskId }, at);
+    await ask({ op: "wait", task_id: t.result.taskId }, at);
+    return got.result.statusMessage;
+  };
+  expect(await message("echo 'x PASSED [ 42%]'; sleep 30", "p-1 marked")).toMatch(/^p-1 marked ████░░░░░░ 42% \ds, log: \//);
+  expect(await message("sleep 30", "p-2 build")).toMatch(/^p-2 build \ds, log: \//);
+  for (const n of [3, 4, 5]) {
+    const t = await ask({ op: "run", cmd: "sleep 1.2; exit 1", label: `p-${n} build` }, at);
+    await ask({ op: "wait", task_id: t.task_id }, at);
+  }
+  expect(await message("sleep 30", "p-6 build")).toMatch(/^p-6 build [█░]{10} ~\d+% \ds, usually 1s, log: \//);
+  const file = join(e.XDG_STATE_HOME, "taskd/history.jsonl");
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  const past = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  expect(past.filter((r) => r.label.endsWith("build"))).toHaveLength(3); // killed ones are left out
+  expect(past.at(-1)).toMatchObject({ label: "p-5 build", cmd: "sleep 1.2; exit 1", rc: 1 });
+  process.kill((await ask({ op: "health" }, at)).pid);
+});
+
 test("mcp modern: cancelling a task kills it; an unknown one is an error", async () => {
   const [t] = await mcp(rpc(1, "tools/call", { ...tasks, name: "task_run", arguments: { cmd: "sleep 300" } }));
   const [ack, none] = await mcp(rpc(1, "tasks/cancel", { ...tasks, taskId: t.result.taskId }) + rpc(2, "tasks/get", { ...tasks, taskId: "zz" }));

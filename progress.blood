@@ -1,0 +1,184 @@
+/// How far a running task is: what its own output says, else what similar past tasks took.
+namespace taskd_blood
+
+const BAR_CELLS: u64 = 10
+/// A marker further up than this belongs to a phase that is over.
+const MARKER_LINES: u64 = 5
+const HISTORY_LINES: u64 = 2000
+const HISTORY_BYTES: u64 = 2_097_152
+const NEIGHBOURS: u64 = 9
+const MIN_NEIGHBOURS: u64 = 3
+const MIN_SIMILARITY: f64 = 0.5
+/// An estimate never claims that the task is done.
+const ESTIMATE_CAP: u64 = 95
+
+/// One finished task, a line of `history.jsonl`.
+@derive(std.Json)
+pub struct PastRun {
+    pub label: str,
+    pub duration_s: f64,
+    pub cmd: Option<str> = .None,
+    pub cwd: Option<str> = .None,
+    pub rc: Option<i32> = .None,
+    pub ended_at: Option<str> = .None,
+}
+
+priv struct Near { similarity: f64, tenths: u64 }
+
+/// How long a task should take: the middle of similar runs, and the range most of them fell in.
+@derive(Copy)
+pub struct Estimate { pub low_s: f64, pub mid_s: f64, pub high_s: f64 }
+
+pub fn history_path(state: str) -> str { std.path.join(state, "history.jsonl") }
+
+/// Appends `run` to the history. Commands may hold secrets, so only the owner may read the file.
+pub fn remember(path: str, run: PastRun) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let line = std.json.encode(run)
+    line.push("\n")
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+}
+
+/// The recent past, oldest first. Lines that do not parse are skipped.
+pub fn recall(path: str) -> Vec<PastRun> needs { std.sys.Fs } {
+    let runs: Vec<PastRun> = []
+    for line in tail_lines_within(path, HISTORY_LINES, HISTORY_BYTES) {
+        if (try std.json.decode<PastRun>(line)) is .Ok(run) { runs.push(run.clone()) }
+    }
+    runs
+}
+
+/// The words of a label that say what kind of work it is: numbers and card ids do not.
+pub fn label_words(label: str) -> Set<str> {
+    let words: Set<str> = Set.new()
+    for word in std.text.split_whitespace(label.replace("+", " ").replace(":", " ")) {
+        let numbered = false
+        let lower = std.bytes.Bytes.new()
+        for i in 0..word.len() {
+            let c = word.byte(i)
+            if c >= '0' && c <= '9' { numbered = true }
+            lower.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+        if !numbered { let _ = words.insert(std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move lower))) }
+    }
+    words
+}
+
+/// The words of a command: programs, flags and paths. As in a label, one with a digit is left out.
+pub fn command_words(cmd: str) -> Set<str> {
+    let words: Set<str> = Set.new()
+    let word = ""
+    let numbered = false
+    for i in 0..cmd.len() + 1 {
+        let c = if i < cmd.len() { cmd.byte(i) } else { ' ' }
+        let digit = c >= '0' && c <= '9'
+        let upper = c >= 'A' && c <= 'Z'
+        if digit || upper || (c >= 'a' && c <= 'z') || c == '_' || c == '/' || c == '.' || c == '-' {
+            numbered = numbered || digit
+            word.push_byte((if upper { c + 32 } else { c }) & 127)
+        } else {
+            if word.len() > 1 && !numbered { let _ = words.insert(word.clone()) }
+            word = ""
+            numbered = false
+        }
+    }
+    words
+}
+
+/// Shared words over all words, from 0 to 1.
+priv fn similarity(a: Set<str>, b: Set<str>) -> f64 {
+    let shared: u64 = 0
+    for word in a.items_view() { if b.contains(word) { shared += 1 } }
+    let all = a.len() + b.len() - shared
+    if all == 0 { 0.0 } else { shared.to_f64() / all.to_f64() }
+}
+
+/// What the past runs most like this one took, the newest first among equals. Alike means by label
+/// or by command, whichever says more. `.None` when too few are alike.
+pub fn estimate(label: str, cmd: str, past: Vec<PastRun>) -> Option<Estimate> {
+    let by_label = label_words(label)
+    let by_cmd = command_words(cmd)
+    let near: Vec<Near> = []
+    for i in 0..past.len() {
+        let run = past[past.len() - 1 - i]
+        let of_label = similarity(by_label, label_words(run.label))
+        let of_cmd = if run.cmd is .Some(c) { similarity(by_cmd, command_words(c)) } else { 0.0 }
+        let s = if of_cmd > of_label { of_cmd } else { of_label }
+        if s >= MIN_SIMILARITY { near.push(Near { similarity: s, tenths: (run.duration_s * 10.0 + 0.5).to_u64() }) }
+    }
+    if near.len() < MIN_NEIGHBOURS { return .None }
+    // The best few, picked in order, so an equal one that is older loses.
+    let best: Vec<u64> = []
+    let taken: Set<u64> = Set.new()
+    for _ in 0..std.num.min(near.len(), NEIGHBOURS) {
+        let pick: u64 = 0
+        let top = -1.0
+        for i in 0..near.len() {
+            if !taken.contains(i) && near[i].similarity > top {
+                top = near[i].similarity
+                pick = i
+            }
+        }
+        let _ = taken.insert(pick)
+        best.push(near[pick].tenths)
+    }
+    best.sort()
+    // With all the neighbours there, one outlier on each side is dropped from the range.
+    let edge: u64 = if best.len() == NEIGHBOURS { 1 } else { 0 }
+    .Some(Estimate {
+        low_s: best[edge].to_f64() / 10.0,
+        mid_s: best[best.len() / 2].to_f64() / 10.0,
+        high_s: best[best.len() - 1 - edge].to_f64() / 10.0,
+    })
+}
+
+/// The number of the last `[ 68%]` in `line`, as pytest prints it.
+priv fn line_percent(line: str) -> Option<u64> {
+    let end = std.text.rfind(line, "%]") ?? return .None
+    let from = end
+    while from > 0 && line.byte(from - 1) >= '0' && line.byte(from - 1) <= '9' { from -= 1 }
+    let open = from
+    while open > 0 && line.byte(open - 1) == ' ' { open -= 1 }
+    if open == 0 || line.byte(open - 1) != '[' { return .None }
+    let n = (try std.text.parse_u64(line[from..end].clone())).ok() ?? return .None
+    if n <= 100 { .Some(n) } else { .None }
+}
+
+/// What the end of the output says about progress, in percent.
+pub fn marker_percent(lines: Vec<str>) -> Option<u64> {
+    for i in 0..lines.len() {
+        if line_percent(lines[lines.len() - 1 - i]) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+pub fn bar(percent: u64) -> str {
+    let out = ""
+    for i in 0..BAR_CELLS { out.push(if (i + 1) * 100 <= percent * BAR_CELLS { "█" } else { "░" }) }
+    out
+}
+
+/// `22s`, or `20s–1m05s` when the ends read differently.
+priv fn usual(e: Estimate) -> str {
+    let low = human_duration(e.low_s.to_u64())
+    let high = human_duration(e.high_s.to_u64())
+    if low == high { low } else { "$low–$high" }
+}
+
+/// `██████░░░░ 68% 2m14s` from a marker, `~68%` from an estimate, just the time without either.
+/// A marker at 100% on a task that still runs is a finished phase, so it does not count.
+pub fn progress_text(marker: Option<u64>, elapsed_s: f64, expected: Option<Estimate>) -> str {
+    let took = human_duration(elapsed_s.to_u64())
+    if marker is .Some(n) && n < 100 { return "${bar(n)} $n% $took" }
+    let .Some(e) = expected else { return took }
+    if e.mid_s < 1.0 { return took }
+    let n = std.num.min((elapsed_s * 100.0 / e.mid_s).to_u64(), ESTIMATE_CAP)
+    "${bar(n)} ~$n% $took, usually ${usual(e)}"
+}
+
+/// The progress of running task `t`, read afresh from its log and the history.
+pub fn progress_of(t: TaskSummary, history: str) -> str needs { std.sys.Fs } {
+    let marker = marker_percent(tail_lines(t.log_path, MARKER_LINES))
+    progress_text(marker, t.duration_s, estimate(t.label, t.cmd, recall(history)))
+}
