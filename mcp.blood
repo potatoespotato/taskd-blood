@@ -15,7 +15,7 @@ const INSTRUCTIONS: str = "Long-running shell tasks. Start one with task_run and
 const TOOLS: str = """
 {"tools":[
 {"name":"task_run",
-"description":"Start a long-running shell command under the taskd daemon and return immediately. The exit code and the tail of the log are delivered when it ends. If the call becomes an MCP task, just keep working. If it returns wait_cmd, right away call Monitor({command: wait_cmd, timeout_ms: 1800000}). Never poll it and never write an `until` loop for it.",
+"description":"Start a long-running shell command under the taskd daemon and return immediately. The exit code and the tail of the log are delivered when it ends. When the command fails and its log names failed pytest tests, you get their names and reasons instead of the tail: no need to read the log for them. If the call becomes an MCP task, just keep working. If it returns wait_cmd, right away call Monitor({command: wait_cmd, timeout_ms: 1800000}). Never poll it and never write an `until` loop for it.",
 "inputSchema":{"type":"object","required":["cmd"],"properties":{
 "cmd":{"type":"string","description":"Shell command, run through `bash -c` in `cwd`."},
 "cwd":{"type":["string","null"],"description":"Working directory. Defaults to the directory of this session."},
@@ -146,6 +146,12 @@ pub fn failure_line(frame: str) -> str {
     "$verdict | last line: ${lines[lines.len() - 1].trim()} | read the log file for the full output"
 }
 
+/// The state of ended task `t`, whose outcome is `text`.
+priv fn completed(t: TaskSummary, text: str, is_error: bool) -> str {
+    let outcome = "{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$is_error}"
+    "{\"resultType\":\"complete\",${task_fields(t, "completed", "")},\"result\":$outcome}"
+}
+
 /// The reply to `tasks/get`, `tasks/cancel` or `tasks/update`.
 priv fn task_method(s: Session, id: str, method: str, task_id: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let op = if method == "tasks/cancel" { "kill" } else { "status" }
@@ -161,6 +167,8 @@ priv fn task_method(s: Session, id: str, method: str, task_id: str) -> str needs
         let progress = progress_of(t, history_path(s.paths.state))
         return result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "working", progress)}}")
     }
+    // The client folds the line breaks of an error, so a list of failed tests is a plain result.
+    if failure_report(t) is .Some(text) { return result_line(id, completed(t, text, false)) }
     let frame = try {
         ask(s.paths.socket, Request { op: "wait", task_id: .Some(task_id.clone()) })?
     } catch {
@@ -169,8 +177,7 @@ priv fn task_method(s: Session, id: str, method: str, task_id: str) -> str needs
     let done = std.json.decode<Finished>(frame) ?? return error_line(id, -32603, "unexpected reply from taskd: $frame")
     let ok = t.rc == .Some(0)
     let text = if ok { done.frame.clone() } else { failure_line(done.frame) }
-    let outcome = "{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${!ok}}"
-    result_line(id, "{\"resultType\":\"complete\",${task_fields(t, "completed", "")},\"result\":$outcome}")
+    result_line(id, completed(t, text, !ok))
 }
 
 /// The reply line to one message, or `.None` for a notification.

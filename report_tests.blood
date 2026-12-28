@@ -1,0 +1,111 @@
+namespace taskd_blood
+
+test "tests are recognised by pytest or by a just recipe" {
+    for cmd in [
+        "uv run pytest -q tests/unit",
+        "docker compose -f x.yml run --rm pytest_runner tests/integration",
+        "just test-integration tests/integration/teams -s 2>&1 | tee out.log",
+        "set -e; just coverage-erase; just coverage-integration tests/a.py",
+        "cd /x && TEST_WITH_SLOW=1 just \\\n  test-unit",
+    ] { assert runs_tests(cmd) }
+    for cmd in ["just lint tests/unit", "just build; ./test-all", "cargo build --release", "bash gates.sh", "adjust test", ""] {
+        assert !runs_tests(cmd)
+    }
+}
+
+test "a failed test gets the reason and the place from its own block" {
+    let r = read_report([
+        "============================= test session starts ==============================",
+        "tests/a.py::test_x[/api/-one] FAILED [ 50%]",
+        "=================================== FAILURES ===================================",
+        "_ test_x[/api/-one] __",
+        "tests/a.py:25: in test_x",
+        "    assert call() == 1",
+        "src/lib.py:7: in call",
+        "_ _ _ _ _ _ _ _ _ _",
+        "E   assert 2 == 1",
+        "E    +  where 2 = call()",
+        "----------------------------- Captured log call -----------------------------",
+        "ERROR    asyncio:base_events.py:1899 Future exception was never retrieved",
+        "E   not a reason",
+        "____ Group.test_y ____",
+        "tests/a.py:40: in test_y",
+        "E   KeyError: 'k'",
+        "=========================== short test summary info ============================",
+        "FAILED tests/a.py::test_x[/api/-one]",
+        "FAILED tests/a.py::Group::test_y - KeyErr...",
+        "================== 2 failed, 1 passed in 2.61s ==================",
+    ])
+    assert r.failed.len() == 2
+    assert r.failed[0].id == "tests/a.py::test_x[/api/-one]"
+    assert r.failed[0].reason == "assert 2 == 1" && r.failed[0].place == "tests/a.py:25"
+    assert r.failed[1].id == "tests/a.py::Group::test_y"
+    assert r.failed[1].reason == "KeyError: 'k'" && r.failed[1].place == "tests/a.py:40"
+    assert r.totals.len() == 1 && r.totals[0] == "2 failed, 1 passed in 2.61s"
+}
+
+test "tests of one name in two files keep their own reasons" {
+    let r = read_report([
+        "___ test_same ___", "a.py:1: in test_same", "E   first",
+        "___ test_same ___", "b.py:2: in test_same", "E   second",
+        "= short test summary info =", "FAILED a.py::test_same", "FAILED b.py::test_same",
+    ])
+    assert r.failed[0].reason == "first" && r.failed[1].reason == "second"
+    assert r.failed[1].place == "b.py:2"
+}
+
+test "errors of collection, setup and teardown are failures too" {
+    let r = read_report([
+        "______ ERROR collecting tests/a.py ______", "tests/a.py:3: in <module>", "E   ImportError: no x",
+        "______ ERROR at setup of test_s ______", "E   OSError: down",
+        "ERROR tests/a.py - Import...", "ERROR tests/b.py::test_s",
+    ])
+    assert r.failed.len() == 2
+    assert r.failed[0].id == "tests/a.py" && r.failed[0].reason == "ImportError: no x"
+    assert r.failed[1].reason == "OSError: down"
+}
+
+test "runs in one log are read together, a repeated test counts once" {
+    let r = read_report([
+        "=== test session starts ===", "FAILED a.py::test_a - one", "=== 1 failed in 1.00s ===",
+        "=== test session starts ===", "FAILED a.py::test_a - two", "FAILED a.py::test_b[x - y] - three", "=== 2 failed in 2.00s ===",
+    ])
+    assert r.failed.len() == 2 && r.totals.len() == 2
+    assert r.failed[0].reason == "one"
+    assert r.failed[1].id == "a.py::test_b[x - y]" && r.failed[1].reason == "three"
+}
+
+test "a reason without a block is told apart from the tests" {
+    let r = read_report(["E   AssertionError: assert 1 == 2", "E     detail", "FAILED a.py::test_a", "1 failed in 1.21s"])
+    assert report_text(r) == "1 failed in 1.21s\n\na.py::test_a\n\nreasons in the log without a test name:\n  AssertionError: assert 1 == 2"
+}
+
+test "a log without failed tests gives nothing" {
+    let r = read_report(["ERROR    x:y.py:1 boom", "FAILED to connect", "ERROR in config.py", "=== 5 passed in 1.00s ===", "_", "___", "_ _"])
+    assert r.failed.is_empty() && r.totals.is_empty()
+}
+
+test "like failures are grouped and long reports are cut" {
+    let r = TestReport { failed: [], totals: [], loose: [] }
+    for i in 0..7 { r.failed.push(FailedTest { id: "a.py::same$i", reason: "same", place: "a.py:1" }) }
+    for i in 0..12 { r.failed.push(FailedTest { id: "a.py::own$i", reason: "own $i", place: "" }) }
+    let text = report_text(r)
+    assert text.starts_with("a.py::same0\na.py::same1\na.py::same2\na.py::same3\na.py::same4\n… and 2 more like these\n  same\n  at a.py:1\n\na.py::own0\n  own 0\n\n")
+    assert text.ends_with("a.py::own8\n  own 8\n\n… and 3 more failed tests, see the log")
+}
+
+test "a group names every place its tests failed at, up to three" {
+    let r = TestReport { failed: [], totals: [], loose: [] }
+    for i in 1..3 { r.failed.push(FailedTest { id: "a.py::t$i", reason: "same", place: "a.py:$i" }) }
+    assert report_text(r) == "a.py::t1\na.py::t2\n  same\n  at a.py:1, a.py:2"
+    for i in 3..5 { r.failed.push(FailedTest { id: "a.py::t$i", reason: "same", place: "a.py:$i" }) }
+    assert report_text(r).ends_with("\n  at a.py:1, a.py:2, a.py:3, …")
+}
+
+test "a long reason is cut between characters" {
+    let long = ""
+    for _ in 0..200 { long.push("яa") }
+    let r = TestReport { failed: [FailedTest { id: "a.py::t", reason: long, place: "" }], totals: [], loose: [] }
+    let text = report_text(r)
+    assert text.len() < 320 && text.ends_with("…")
+}

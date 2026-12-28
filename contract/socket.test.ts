@@ -279,3 +279,27 @@ test("mcp modern: cancelling a task kills it; an unknown one is an error", async
   expect(await wait(t.result.taskId)).toContain("FAILED rc=?");
   expect(none.error.code).toBe(-32602);
 });
+
+test("a failed pytest run is reported by its tests, through MCP and through taskd wait", async () => {
+  const log = ["= test session starts =", "___ test_a ___", "t/a.py:3: in test_a", "E   assert 1 == 2",
+    "= short test summary info =", "FAILED t/a.py::test_a", "= 1 failed, 2 passed in 0.10s ="].join("\\n");
+  const start = async (cmd: string) => {
+    const [t] = await mcp(rpc(1, "tools/call", { ...tasks, name: "task_run", arguments: { cmd, label: "red" } }));
+    await wait(t.result.taskId);
+    const [got] = await mcp(rpc(1, "tasks/get", { ...tasks, taskId: t.result.taskId }));
+    return { id: t.result.taskId, status: got.result.status, ...got.result.result };
+  };
+  const red = await start(`printf '${log}\\n'; exit 1 # pytest`);
+  expect([red.status, red.isError]).toEqual(["completed", false]);
+  const text = red.content[0].text;
+  expect(text).toMatch(/^\[taskd\] red FAILED rc=1 in 0s \(task \w+\) log=\S+\n1 failed, 2 passed in 0\.10s\n\nt\/a\.py::test_a\n  assert 1 == 2\n  at t\/a\.py:3$/);
+  expect(await cli(["wait", red.id])).toMatchObject({ code: 0, out: `${text}\n` });
+  const broken = await start("echo no docker; exit 1 # pytest");
+  expect(broken.isError).toBe(true);
+  expect(broken.content[0].text).toContain("| last line: no docker |");
+  const script = await start(`printf '${log}\\nlint broke\\n'; exit 1`); // the command does not say it runs tests
+  expect(script.isError).toBe(false);
+  expect(script.content[0].text).toContain("t/a.py::test_a\n  assert 1 == 2\n");
+  expect(script.content[0].text).toMatch(/\n\n--- last 5 lines ---\n(.*\n){4}lint broke$/);
+  expect((await start(`printf '${log}\\n' # pytest`)).content[0].text).toContain("red ok rc=0");
+});

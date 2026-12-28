@@ -1,0 +1,246 @@
+/// Which tests failed and why, read from the log of a pytest run, so that nobody has to open it.
+namespace taskd_blood
+
+/// Several runs in one log reach megabytes, and the first reason may be near the top.
+const REPORT_WINDOW_BYTES: u64 = 16_777_216
+const MAX_GROUPS: u64 = 10
+const MAX_NAMES: u64 = 5
+const MAX_PLACES: u64 = 3
+const MAX_LOOSE: u64 = 3
+const MAX_TOTALS: u64 = 5
+const MAX_REASON_BYTES: u64 = 300
+/// How much of the log end a script shows next to its failed tests.
+const SCRIPT_TAIL: u64 = 5
+
+/// One failed test. `reason` and `place` are empty when the log does not tell.
+pub struct FailedTest { pub id: str, pub reason: str, pub place: str }
+
+/// `totals` are the closing lines of the failed runs, `loose` the reasons no test could be found for.
+pub struct TestReport { pub failed: Vec<FailedTest>, pub totals: Vec<str>, pub loose: Vec<str> }
+
+/// The part of the log under one `____ test_name ____` heading.
+priv struct Block { name: str, reason: str, places: Vec<str>, used: bool }
+
+priv struct Group { reason: str, places: Vec<str>, ids: Vec<str> }
+
+// ── The command ─────────────────────────────────────────────────────────────
+
+/// Whether `cmd` runs pytest: by name, or through a `just` recipe called after tests or coverage.
+/// Tests in docker are started in one of these two ways as well.
+pub fn runs_tests(cmd: str) -> bool {
+    if cmd.contains("pytest") { return true }
+    let text = cmd.replace("\\\n", " ")
+    for mark in ["\n", ";", "&", "|", "(", ")"] { text = text.replace(mark, " ; ") }
+    let after_just = false
+    for word in std.text.split_whitespace(text) {
+        if word == ";" {
+            after_just = false
+        } else if word == "just" || word.ends_with("/just") {
+            after_just = true
+        } else if after_just && !word.contains("/") && !word.contains(".") && (word.contains("test") || word.contains("coverage")) {
+            return true
+        }
+    }
+    false
+}
+
+// ── The log ─────────────────────────────────────────────────────────────────
+
+/// The name in `____ name ____`, or `.None` for any other line.
+priv fn block_name(line: str) -> Option<str> {
+    if !line.starts_with("_") || !line.ends_with("_") { return .None }
+    let from: u64 = 0
+    while from < line.len() && line.byte(from) == '_' { from += 1 }
+    let to = line.len()
+    while to > from && line.byte(to - 1) == '_' { to -= 1 }
+    if to < from + 3 || line.byte(from) != ' ' || line.byte(to - 1) != ' ' { return .None }
+    let name = line[from + 1..to - 1].clone()
+    // `_ _ _ _` parts the frames of one traceback.
+    if name.starts_with("_ ") || name == "_" { return .None }
+    for prefix in ["ERROR at setup of ", "ERROR at teardown of ", "ERROR collecting "] {
+        if name.starts_with(prefix) { return .Some(name[prefix.len()..name.len()].clone()) }
+    }
+    .Some(name)
+}
+
+/// `path.py:12` from `path.py:12: in test_x` or `path.py:12: AssertionError`.
+priv fn place_of(line: str) -> Option<str> {
+    if line.is_empty() || line.byte(0) <= ' ' { return .None }
+    let at = line.find(".py:") ?? return .None
+    let from = at + 4
+    let to = from
+    while to < line.len() && line.byte(to) >= '0' && line.byte(to) <= '9' { to += 1 }
+    if to == from || to >= line.len() || line.byte(to) != ':' || line[0..at].contains(" ") { return .None }
+    .Some(line[0..to].clone())
+}
+
+/// The test and the reason, maybe empty, in `FAILED path.py::test[x] - reason`. The log records of
+/// a test may start with ERROR too, but do not name a file right after it.
+priv fn summary_line(line: str) -> Option<(str, str)> {
+    let rest = if line.starts_with("FAILED ") { line[7..line.len()].clone() } else if line.starts_with("ERROR ") { line[6..line.len()].clone() } else { return .None }
+    let file_end = (rest.find(".py") ?? return .None) + 3
+    if rest[0..file_end].contains(" ") { return .None }
+    if file_end < rest.len() && !rest[file_end..rest.len()].starts_with("::") && !rest[file_end..rest.len()].starts_with(" - ") { return .None }
+    // Parameters may hold ` - ` themselves.
+    let dash = rest.find(" - ") ?? rest.len()
+    let bracket = rest.find("[") ?? rest.len()
+    let end = if bracket < dash {
+        if (try rest.find("] - ")) is .Ok(at) { at + 1 } else { rest.len() }
+    } else {
+        dash
+    }
+    let reason = if end + 3 <= rest.len() { rest[end + 3..rest.len()].trim() } else { "" }
+    .Some((rest[0..end].trim(), reason))
+}
+
+/// How pytest heads the block of test `id`: `Class.test_name[x]`, or the file when it did not import.
+priv fn heading_of(id: str) -> str {
+    let at = id.find("::") ?? return id.clone()
+    let name = id[at + 2..id.len()].clone()
+    let bracket = name.find("[") ?? name.len()
+    "${name[0..bracket].clone().replace("::", ".")}${name[bracket..name.len()]}"
+}
+
+/// `1 failed, 2 passed in 3.1s` from the closing line of a run in which something failed.
+priv fn totals_of(line: str) -> Option<str> {
+    if line.is_empty() || !(line.byte(0) == '=' || (line.byte(0) >= '0' && line.byte(0) <= '9')) { return .None }
+    if !line.contains(" in ") || !(line.contains(" failed") || line.contains(" error")) { return .None }
+    let from: u64 = 0
+    while from < line.len() && line.byte(from) == '=' { from += 1 }
+    let to = line.len()
+    while to > from && line.byte(to - 1) == '=' { to -= 1 }
+    let text = line[from..to].trim()
+    if text.is_empty() || text.byte(0) < '0' || text.byte(0) > '9' { return .None }
+    .Some(text)
+}
+
+/// The place in the test's own file when there is one: the last frame is often inside a library.
+priv fn best_place(places: Vec<str>, id: str) -> str {
+    let file = "${id[0..id.find("::") ?? id.len()]}:"
+    for i in 0..places.len() {
+        let place = places[places.len() - 1 - i]
+        if place.starts_with(file) { return place.clone() }
+    }
+    if places.is_empty() { "" } else { places[places.len() - 1].clone() }
+}
+
+/// Reads the output of one or more pytest runs. A test that failed in several of them counts once.
+pub fn read_report(lines: Vec<str>) -> TestReport {
+    let report = TestReport { failed: [], totals: [], loose: [] }
+    let seen: Set<str> = Set.new()
+    let blocks: Vec<Block> = []
+    let inside = false
+    for line in lines {
+        if line.starts_with("=") {
+            inside = false
+            // The same test may fail in the next run for another reason.
+            if line.contains(" test session starts ") { blocks = [] }
+        }
+        if block_name(line) is .Some(name) {
+            blocks.push(Block { name, reason: "", places: [], used: false })
+            inside = true
+        } else if line.starts_with("E   ") && line.len() > 4 && line.byte(4) != ' ' {
+            let reason = line[4..line.len()].trim()
+            if inside {
+                let last = blocks.len() - 1
+                if blocks[last].reason.is_empty() { blocks[last].reason = reason }
+            } else if report.loose.len() < MAX_LOOSE && !report.loose.contains(reason) {
+                report.loose.push(reason)
+            }
+        } else if inside && line.starts_with("---") && line.contains(" Captured ") {
+            inside = false
+        } else if summary_line(line) is .Some(found) {
+            let (id, short) = found
+            let heading = heading_of(id)
+            let reason = short
+            let place = ""
+            for b in mut blocks {
+                if !b.used && b.name == heading {
+                    b.used = true
+                    if !b.reason.is_empty() { reason = b.reason.clone() }
+                    place = best_place(b.places, id)
+                    break
+                }
+            }
+            if seen.insert(id.clone()) { report.failed.push(FailedTest { id, reason, place }) }
+        } else if totals_of(line) is .Some(text) {
+            if !report.totals.contains(text) { report.totals.push(text) }
+        } else if inside && place_of(line) is .Some(place) {
+            let last = blocks.len() - 1
+            blocks[last].places.push(place)
+        }
+    }
+    report
+}
+
+// ── The text ────────────────────────────────────────────────────────────────
+
+priv fn shortened(s: str) -> str {
+    if s.len() <= MAX_REASON_BYTES { return s.clone() }
+    "${s[0..s.floor_char_boundary(MAX_REASON_BYTES)]}…"
+}
+
+/// The report for people and agents; tests that failed for the same reason stand together.
+pub fn report_text(r: TestReport) -> str {
+    let groups: Vec<Group> = []
+    for t in r.failed {
+        let known = false
+        for g in mut groups {
+            if g.reason == t.reason {
+                g.ids.push(t.id.clone())
+                if !t.place.is_empty() && !g.places.contains(t.place) { g.places.push(t.place.clone()) }
+                known = true
+                break
+            }
+        }
+        if !known {
+            let places: Vec<str> = if t.place.is_empty() { [] } else { [t.place.clone()] }
+            groups.push(Group { reason: t.reason.clone(), places, ids: [t.id.clone()] })
+        }
+    }
+    let parts: Vec<str> = []
+    // The last runs matter most when there are many.
+    let skip = if r.totals.len() > MAX_TOTALS { r.totals.len() - MAX_TOTALS } else { 0 }
+    if !r.totals.is_empty() { parts.push(std.text.join(r.totals.slice(skip, r.totals.len()), "\n")) }
+    let told: u64 = 0
+    let unexplained = false
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if g.reason.is_empty() { unexplained = true }
+        if i >= MAX_GROUPS { continue }
+        told += g.ids.len()
+        let shown = std.num.min(g.ids.len(), MAX_NAMES)
+        let part = std.text.join(g.ids.slice(0, shown), "\n")
+        if g.ids.len() > shown { part.push("\n… and ${g.ids.len() - shown} more like these") }
+        if !g.reason.is_empty() { part.push("\n  ${shortened(g.reason)}") }
+        if !g.places.is_empty() {
+            part.push("\n  at ${std.text.join(g.places.slice(0, std.num.min(g.places.len(), MAX_PLACES)), ", ")}")
+            if g.places.len() > MAX_PLACES { part.push(", …") }
+        }
+        parts.push(part)
+    }
+    if told < r.failed.len() { parts.push("… and ${r.failed.len() - told} more failed tests, see the log") }
+    if unexplained && !r.loose.is_empty() {
+        let part = "reasons in the log without a test name:"
+        for reason in r.loose { part.push("\n  ${shortened(reason)}") }
+        parts.push(part)
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// What to say about ended task `t` in place of its log tail, or `.None` when it passed, was killed
+/// or its log names no failed test. A command that does not say it runs tests, such as a script of
+/// several steps, may have failed for another reason, so the end of its log is told as well.
+pub fn failure_report(t: TaskSummary) -> Option<str> needs { std.sys.Fs } {
+    let .Some(rc) = t.rc else { return .None }
+    if rc == 0 { return .None }
+    let report = read_report(tail_lines_within(t.log_path, REPORT_WINDOW_BYTES, REPORT_WINDOW_BYTES))
+    if report.failed.is_empty() { return .None }
+    let text = "${completion_frame(t, [])}\n${report_text(report)}"
+    if !runs_tests(t.cmd) {
+        let tail = tail_lines(t.log_path, SCRIPT_TAIL)
+        text.push("\n\n--- last ${tail.len()} lines ---")
+        for line in tail { text.push("\n${shortened(line)}") }
+    }
+    .Some(text)
+}

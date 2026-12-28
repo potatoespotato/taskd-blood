@@ -66,13 +66,20 @@ pub fn ensure_daemon(paths: Paths, exe: str) needs { std.sys.Unix, std.sys.Net, 
     fail std.sys.io(.TimedOut, "the daemon, see ${paths.state}/daemon.log")
 }
 
+/// The failed tests of ended task `id`, if it was a test run. Read here and not in the daemon,
+/// which has one thread for everybody. Without an answer the frame is still good.
+priv fn report_of(paths: Paths, id: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let answer = ask(paths.socket, Request { op: "status", task_id: .Some(id.clone()) }) ?? return .None
+    failure_report(std.json.decode<TaskSummary>(answer) ?? return .None)
+}
+
 /// `taskd wait ID`: prints the completion frame once the task ends. Always prints something,
 /// because to whoever watches the output silence means "still running".
-pub fn wait_for(paths: Paths, id: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn wait_for(paths: Paths, id: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let reply = try ask(paths.socket, Request { op: "wait", task_id: .Some(id.clone()) })
     let (text, code): (str, u8) = match reply {
         .Ok(line) => if (try std.json.decode<Finished>(line)) is .Ok(done) {
-            (done.frame, 0)
+            (report_of(paths, id) ?? done.frame, 0)
         } else {
             ("[taskd] cannot wait for task $id: $line", 1)
         },
